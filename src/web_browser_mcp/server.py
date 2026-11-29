@@ -70,6 +70,10 @@ _limiter = WriteLimiter(_settings)
 _linkedin = LinkedInHelper(_browser, _limiter)
 
 
+# Common AI clients (e.g. Claude) reject images taller than 8,000 px.
+MAX_SCREENSHOT_HEIGHT = 7_500
+
+
 def _json(data: Any) -> str:
     return json.dumps(data, indent=2, ensure_ascii=False)
 
@@ -100,22 +104,26 @@ def _tool_errors(func):
     return wrapper
 
 
-async def _page_header(page) -> str:
+async def _page_header(page, detail: str = "") -> str:
+    """Title, URL, and optional detail line, then pop-ups / blocked page loads since the last report."""
+    await _browser.enforce_policy(page)
     try:
         title = await page.title()
     except Exception:
         title = ""
-    return f"🌐 {title or '(untitled)'}\n   {page.url}"
+    sess = _browser.session_for(page)
+    detail = f"\n   {detail}" if detail else ""
+    return f"🌐 {title or '(untitled)'}\n   {page.url}{detail}" + (_page_notes(sess) if sess else "")
 
 
-def _dialog_notes(sess) -> str:
-    """Describe (and forget) the alert/confirm/prompt pop-ups recorded since the last call."""
-    seen = list(sess.dialogs)
-    sess.dialogs.clear()
+def _page_notes(sess) -> str:
+    """Report (and forget) pop-ups and blocked page loads recorded since the last call."""
+    seen = list(sess.notes)
+    sess.notes.clear()
     if not seen:
         return ""
-    lines = [f"\n   💬 The page showed a pop-up: {d}" for d in seen]
-    if any(d.endswith("dismissed") for d in seen):
+    lines = [f"\n   {note}" for note in seen]
+    if any(note.startswith("💬") and note.endswith("dismissed") for note in seen):
         lines.append("\n   (dismissed for safety; if the user wants to go ahead, repeat the click with confirm=true)")
     return "".join(lines)
 
@@ -279,10 +287,9 @@ async def browser_navigate(url: str, session_name: str = "default") -> str:
     sess = await _browser.session(session_name)
     async with sess.lock:
         page = await _browser.page(session_name)
-        sess.dialogs.clear()
         status = await _browser.goto(page, url)
         sess.action_count += 1
-        return f"{await _page_header(page)}\n   HTTP {status if status is not None else '—'}{_dialog_notes(sess)}"
+        return await _page_header(page, f"HTTP {status if status is not None else '—'}")
 
 
 @_tool(_NON_DESTRUCTIVE)
@@ -460,12 +467,13 @@ async def browser_get_links(contains: str = "", max_links: int = 100, session_na
 
 @_tool(_READ_ONLY)
 @_tool_errors
-async def browser_screenshot(full_page: bool = False, ref: str = "", session_name: str = "default") -> Image:
+async def browser_screenshot(full_page: bool = False, ref: str = "", session_name: str = "default") -> list:
     """
     Take a screenshot of the active tab (or of one element) and return the image.
 
     Args:
         full_page: Capture the whole scrollable page instead of the visible area
+                   (very long pages are cut at 7,500 px; scroll and take more screenshots for the rest)
         ref: Capture only this element (ref from browser_snapshot)
         session_name: Browser session to use
     """
@@ -474,10 +482,22 @@ async def browser_screenshot(full_page: bool = False, ref: str = "", session_nam
         page = await _browser.page(session_name)
         if ref:
             target = await _browser.locate(page, ref=ref)
-            data = await target.screenshot(type="jpeg", quality=70)
-        else:
-            data = await page.screenshot(full_page=full_page, type="jpeg", quality=70)
-        return Image(data=data, format="jpeg")
+            return [Image(data=await target.screenshot(type="jpeg", quality=70), format="jpeg")]
+        if not full_page:
+            return [Image(data=await page.screenshot(type="jpeg", quality=70), format="jpeg")]
+        height = await page.evaluate("Math.max(document.body.scrollHeight, document.documentElement.scrollHeight)")
+        if height <= MAX_SCREENSHOT_HEIGHT:
+            return [Image(data=await page.screenshot(full_page=True, type="jpeg", quality=70), format="jpeg")]
+        width = (page.viewport_size or {}).get("width", _settings.viewport_width)
+        data = await page.screenshot(
+            full_page=True, type="jpeg", quality=70,
+            clip={"x": 0, "y": 0, "width": width, "height": MAX_SCREENSHOT_HEIGHT},
+        )
+        return [
+            Image(data=data, format="jpeg"),
+            f"✂️ The page is {height} px tall; this shows the top {MAX_SCREENSHOT_HEIGHT} px "
+            "(AI clients reject taller images). Scroll down and take more screenshots for the rest.",
+        ]
 
 
 # ============================================================
@@ -526,7 +546,6 @@ async def browser_click(
             opened.append(new_page)
 
         sess.context.on("page", on_page)
-        sess.dialogs.clear()
         sess.accept_dialogs = confirm
         try:
             await target.click()
@@ -544,7 +563,7 @@ async def browser_click(
             if new_tab in sess.pages:
                 sess.active_index = sess.pages.index(new_tab)
             note = "\n   (the click opened a new tab; it is now the active tab)"
-        return f"✅ Clicked {label!r}\n{await _page_header(sess.active_page())}{note}{_dialog_notes(sess)}"
+        return f"✅ Clicked {label!r}\n{await _page_header(sess.active_page())}{note}"
 
 
 @_tool(_MAY_CHANGE_DATA)
@@ -597,14 +616,13 @@ async def browser_fill(
                 f"a message.\n  • Page: {page.url}\n"
                 "Show this to the user and call browser_fill again with confirm=true after they approve."
             )
-        sess.dialogs.clear()
         sess.accept_dialogs = confirm
         try:
             await target.press("Enter")
             await settle(page, idle_ms=2000)
         finally:
             sess.accept_dialogs = False
-        return f"{filled}\n{await _page_header(page)}{_dialog_notes(sess)}"
+        return f"{filled}\n{await _page_header(page)}"
 
 
 @_tool(_NON_DESTRUCTIVE)
@@ -661,7 +679,6 @@ async def browser_press_key(key: str, confirm: bool = False, session_name: str =
                     f"submit the form or send a message.\n  • Page: {page.url}\n"
                     "Show this to the user and call browser_press_key again with confirm=true after they approve."
                 )
-        sess.dialogs.clear()
         sess.accept_dialogs = confirm
         try:
             await page.keyboard.press(key)
@@ -669,7 +686,7 @@ async def browser_press_key(key: str, confirm: bool = False, session_name: str =
         finally:
             sess.accept_dialogs = False
         sess.action_count += 1
-        return f"✅ Pressed {key}\n{await _page_header(page)}{_dialog_notes(sess)}"
+        return f"✅ Pressed {key}\n{await _page_header(page)}"
 
 
 @_tool(_NON_DESTRUCTIVE)

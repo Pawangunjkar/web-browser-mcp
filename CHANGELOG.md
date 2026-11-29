@@ -1,5 +1,23 @@
 # Changelog
 
+## [1.3.0] — 2026-11-29
+
+### Fixed
+- `BROWSER_ALLOWED_DOMAINS` / `BROWSER_BLOCKED_DOMAINS` were only checked for URLs passed to
+  `browser_navigate`; clicking a link, a new tab, or a redirect could reach a blocked site. Every page
+  load is now checked: links, new tabs, and script navigations are stopped before any request is sent,
+  and pages that arrive via an HTTP redirect are cleared before any tool can read them. Blocked loads
+  are reported in the tool output.
+- A search whose results mention "captcha" or "unusual traffic" was reported as a bot check on every
+  engine. Bot checks are now only detected on result pages that have no results.
+- Full-page screenshots of long pages (e.g. 1366×30000 px) were rejected by AI clients that cap images
+  at 8,000 px. They now stop at 7,500 px, with a note to scroll for the rest.
+
+### Added
+- `BROWSER_BLOCK_PRIVATE_NETWORKS` refuses localhost and private/internal addresses (including
+  hostnames that resolve to them, and the 169.254.169.254 cloud metadata endpoint). On by default in
+  the Docker image, which listens on 0.0.0.0.
+
 ## [1.2.0] — 2026-11-27
 
 ### Added

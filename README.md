@@ -91,7 +91,7 @@ web_browser_mcp.server (FastMCP — 34 tools + /health)
 | **Site pop-ups follow the same gate** | JavaScript `alert` / `confirm` / `prompt` pop-ups are reported in the tool output and dismissed, unless they appear during a `browser_click(confirm=true)` the user already approved. |
 | **Rate limiting on LinkedIn** | Enforces a daily cap (default 20 edits/day) and minimum cooldown (default 10 s between edits), persisted on disk across server restarts. |
 | **No CAPTCHA bypassing** | Bot challenges are reported to the user; `web_search` falls back across search engines rather than attempting to solve or evade challenges. |
-| **URL & download guardrails** | `file://`, `javascript:`, and browser-internal URLs are blocked by default. Optional `BROWSER_ALLOWED_DOMAINS` / `BROWSER_BLOCKED_DOMAINS` restrict navigation; file downloads are disabled. |
+| **URL & download guardrails** | `file://`, `javascript:`, and browser-internal URLs are blocked by default. Optional `BROWSER_ALLOWED_DOMAINS` / `BROWSER_BLOCKED_DOMAINS` / `BROWSER_BLOCK_PRIVATE_NETWORKS` apply to every page load — clicked links, new tabs, script and HTTP redirects — not just `browser_navigate`; blocked loads are reported in the tool output. File downloads are disabled. |
 | **Local-first defaults** | Profiles stay in `~/.web-browser-mcp`. HTTP mode binds to `127.0.0.1` unless `HOST` is overridden. |
 
 ---
@@ -236,7 +236,7 @@ Every tool accepts an optional `session_name` (default `"default"`). Each sessio
 | `browser_get_text` | Read visible text of the page or a selector, paginated via `offset` / `next_offset`; supports `main_content_only`. |
 | `browser_snapshot` | List interactive elements with short refs (`e1`, `e2`, …); `scope="dialog"` targets only an open modal. |
 | `browser_get_links` | List page links, optionally filtered by substring. |
-| `browser_screenshot` | Capture viewport, full page, or a specific ref as a JPEG image. |
+| `browser_screenshot` | Capture viewport, full page, or a specific ref as a JPEG image (full-page shots stop at 7,500 px so AI clients accept them). |
 
 ### Category 4: Interacting (6)
 
@@ -292,6 +292,7 @@ All settings are optional — see [`.env.example`](.env.example).
 | `BROWSER_ALLOWED_DOMAINS` | *(all)* | Comma-separated domain allowlist (subdomains included). |
 | `BROWSER_BLOCKED_DOMAINS` | *(none)* | Comma-separated domain blocklist. |
 | `BROWSER_ALLOW_FILE_URLS` | `false` | Allow opening local `file://` pages. |
+| `BROWSER_BLOCK_PRIVATE_NETWORKS` | `false` (`true` in Docker) | Refuse localhost and private/internal addresses, including hostnames that resolve to them. Use when others can reach the server. |
 | `LINKEDIN_MAX_WRITES_PER_DAY` | `20` | Daily limit on LinkedIn write operations. |
 | `LINKEDIN_MIN_SECONDS_BETWEEN_WRITES` | `10` | Minimum delay between LinkedIn write operations. |
 | `WEB_BROWSER_MCP_DISABLE_LINKEDIN` | `false` | Disable LinkedIn tools (enabled in headless Docker containers). |
@@ -327,7 +328,7 @@ uv sync
 uv run python -m unittest discover -s tests -v
 ```
 
-The test suite (**34 tests**, run by GitHub Actions on every push and pull request) launches a real headless browser against [tests/fake_site.py](tests/fake_site.py) — simulating regular pages, DuckDuckGo/Bing search results with CAPTCHA fallback, and a LinkedIn profile editor — so it requires **no internet access and no real LinkedIn account**. Set `BROWSER_CHANNEL=chromium` to test against bundled Chromium instead of Chrome.
+The test suite (**38 tests**, run by GitHub Actions on every push and pull request) launches a real headless browser against [tests/fake_site.py](tests/fake_site.py) — simulating regular pages, DuckDuckGo/Bing search results with CAPTCHA fallback, and a LinkedIn profile editor — so it requires **no internet access and no real LinkedIn account**. Set `BROWSER_CHANNEL=chromium` to test against bundled Chromium instead of Chrome.
 
 ---
 

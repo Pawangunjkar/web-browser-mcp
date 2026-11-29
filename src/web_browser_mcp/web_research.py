@@ -126,14 +126,16 @@ async def search(manager: BrowserManager, context: BrowserContext, query: str,
     page = await context.new_page()
     try:
         await manager.goto(page, url)
-        lowered_url = page.url.lower()
-        body = ((await manager.text(page)) or "")[:3000].lower()
-        if any(marker in lowered_url or marker in body for marker in _BOT_CHECK_MARKERS):
-            raise BotCheckError(
-                f"❌ {engine} is asking for a human verification (CAPTCHA). This server does not bypass those. "
-                "Try another engine, or solve it yourself in the browser window and search again."
-            )
         raw = await page.evaluate(_RESULTS_JS, engine)
+        if not raw:
+            # Only a page without results can be a bot check: result snippets may mention "captcha" too.
+            lowered_url = page.url.lower()
+            body = ((await manager.text(page)) or "")[:3000].lower()
+            if any(marker in lowered_url or marker in body for marker in _BOT_CHECK_MARKERS):
+                raise BotCheckError(
+                    f"❌ {engine} is asking for a human verification (CAPTCHA). This server does not bypass "
+                    "those. Try another engine, or solve it yourself in the browser window and search again."
+                )
     finally:
         await page.close()
 

@@ -37,7 +37,24 @@ os.environ["LINKEDIN_MAX_WRITES_PER_DAY"] = "50"
 import fake_site  # noqa: E402
 from web_browser_mcp import server, web_research  # noqa: E402
 from web_browser_mcp.browser_manager import BrowserManager  # noqa: E402
-from web_browser_mcp.config import BrowserSettings, WriteLimiter, check_url_allowed, normalize_url  # noqa: E402
+from web_browser_mcp.config import (  # noqa: E402
+    BrowserSettings,
+    WriteLimiter,
+    check_url_allowed,
+    normalize_url,
+    resolves_to_private,
+)
+
+
+def jpeg_height(data: bytes) -> int:
+    """Read the image height from a JPEG's start-of-frame marker."""
+    i = 2
+    while i < len(data):
+        marker, length = data[i + 1], int.from_bytes(data[i + 2:i + 4], "big")
+        if marker in (0xC0, 0xC2):
+            return int.from_bytes(data[i + 5:i + 7], "big")
+        i += 2 + length
+    raise ValueError("not a JPEG")
 
 
 # ============================================================
@@ -69,6 +86,17 @@ class UrlPolicyTests(unittest.TestCase):
         self.assertIn("not in BROWSER_ALLOWED_DOMAINS", check_url_allowed("https://notlinkedin.com", s))
         s2 = self.settings(blocked_domains=["evil.com"])
         self.assertIn("blocked", check_url_allowed("https://sub.evil.com/x", s2))
+
+    def test_private_networks(self):
+        s = self.settings(block_private_networks=True)
+        for url in ("http://localhost:8080/", "http://127.0.0.1/", "http://10.1.2.3/", "http://192.168.1.1/",
+                    "http://169.254.169.254/latest/meta-data/", "http://[::1]/", "http://[::ffff:127.0.0.1]/",
+                    "http://app.localhost/"):
+            self.assertIn("private/internal", check_url_allowed(url, s), url)
+        self.assertIsNone(check_url_allowed("https://example.com/", s))
+        self.assertIsNone(check_url_allowed("http://8.8.8.8/", s))
+        self.assertIsNone(check_url_allowed("http://10.1.2.3/", self.settings()))  # off by default
+        self.assertTrue(asyncio.run(resolves_to_private("localhost")))
 
 
 class HeuristicTests(unittest.TestCase):
@@ -287,6 +315,37 @@ class PageToolTests(BrowserTestCase):
         self.assertIn("file://", self.run_async(server.browser_navigate("file:///C:/Windows/win.ini")))
         self.assertIn("Only http(s)", self.run_async(server.browser_navigate("javascript:alert(1)")))
 
+    def test_blocklist_applies_to_clicks_and_redirects(self):
+        self.run_async(server._browser.close("default"))  # the guard is installed when a session starts
+        server._settings.blocked_domains = ["localhost"]
+        try:
+            out = self.run_async(server.browser_navigate(self.url("/redirect-local")))
+            self.assertIn("localhost is blocked by BROWSER_BLOCKED_DOMAINS", out)
+            self.assertIn("localhost is blocked", self.run_async(server.web_read_page(self.url("/redirect-local"))))
+
+            self.run_async(server.browser_navigate(self.url("/links-out")))
+            out = self.run_async(server.browser_click(text="External page two"))
+            self.assertIn("🚫 Blocked a page load", out)
+            self.assertNotIn("Page Two", out)
+
+            self.run_async(server.browser_navigate(self.url("/links-out")))
+            out = self.run_async(server.browser_click(text="Redirecting link"))  # HTTP redirect: not seen by route()
+            self.assertIn("🚫 Blocked a page load: localhost is blocked", out)
+            self.assertIn("about:blank", out)
+            self.assertNotIn("Reached the second page", self.run_async(server.browser_get_text()))
+        finally:
+            server._settings.blocked_domains = []
+            self.run_async(server._browser.close("default"))
+
+    def test_full_page_screenshot_is_capped(self):
+        self.run_async(server.browser_navigate(self.url("/tall")))
+        image, note = self.run_async(server.browser_screenshot(full_page=True))
+        self.assertEqual(jpeg_height(image.data), server.MAX_SCREENSHOT_HEIGHT)
+        self.assertIn(f"shows the top {server.MAX_SCREENSHOT_HEIGHT} px", note)
+        self.run_async(server.browser_navigate(self.url("/page2")))
+        (small,) = self.run_async(server.browser_screenshot(full_page=True))
+        self.assertLess(jpeg_height(small.data), server.MAX_SCREENSHOT_HEIGHT)
+
     def test_status_lists_session(self):
         self.run_async(server.browser_navigate(self.url("/page2")))
         self.assertIn("🟢 default", self.run_async(server.browser_status()))
@@ -299,6 +358,11 @@ class ResearchTests(BrowserTestCase):
         self.assertIn(self.url("/page1"), out)
         self.assertNotIn("ads.example", out)
         self.assertNotIn("duckduckgo.com/l/", out)
+
+    def test_results_mentioning_captcha_are_not_a_bot_check(self):
+        out = self.run_async(server.web_search("captcha solver libraries"))
+        self.assertIn("Kubernetes rollouts guide", out)
+        self.assertNotIn("human verification", out)
 
     def test_captcha_is_reported_not_bypassed(self):
         web_research.SEARCH_ENGINES["bing"] = self.url("/captcha?q={q}")

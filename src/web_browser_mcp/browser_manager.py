@@ -17,11 +17,13 @@ Design notes
 from __future__ import annotations
 
 import asyncio
+import functools
 import re
 import sys
 import time
 from dataclasses import dataclass, field
 from typing import Any, Optional
+from urllib.parse import urlsplit
 
 from playwright.async_api import (
     BrowserContext,
@@ -33,10 +35,11 @@ from playwright.async_api import (
     async_playwright,
 )
 
-from web_browser_mcp.config import BrowserSettings, check_url_allowed, normalize_url
+from web_browser_mcp.config import BrowserSettings, check_url_allowed, normalize_url, resolves_to_private
 
 MAX_TEXT_CHARS = 15_000
 MAX_SNAPSHOT_ELEMENTS = 150
+_BLOCK_NOTE = "🚫 Blocked a page load: "
 
 # Words on a button/link that usually mean "this changes something".
 _SUBMIT_WORDS = re.compile(
@@ -214,7 +217,7 @@ class BrowserSession:
     action_count: int = 0
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     accept_dialogs: bool = False
-    dialogs: list[str] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)  # pop-ups and blocked page loads, reported by the next tool
 
     @property
     def pages(self) -> list[Page]:
@@ -270,6 +273,7 @@ class BrowserManager:
             profile.mkdir(parents=True, exist_ok=True)
 
             attempts = [wanted] if wanted in ("chromium", "bundled") else [wanted, "chromium"]
+            guarded = self.settings.navigation_rules_active
             errors: list[str] = []
             for attempt in attempts:
                 try:
@@ -279,6 +283,8 @@ class BrowserManager:
                         channel=None if attempt in ("chromium", "bundled") else attempt,
                         viewport={"width": self.settings.viewport_width, "height": self.settings.viewport_height},
                         accept_downloads=False,
+                        # Service workers can answer requests without passing through context.route().
+                        service_workers="block" if guarded else "allow",
                         args=["--no-first-run", "--no-default-browser-check"],
                     )
                 except PlaywrightError as exc:
@@ -296,6 +302,11 @@ class BrowserManager:
                 context.on("page", lambda p, s=session: self._watch_dialogs(s, p))
                 for existing_page in context.pages:
                     self._watch_dialogs(session, existing_page)
+                if guarded:
+                    # Enforce the URL policy on every page load (links, redirects, new tabs), not only
+                    # on URLs passed to browser_navigate. Routing disables the HTTP cache, so only when needed.
+                    # partial, not a 2-arg lambda: Playwright passes (route, request) to 2-parameter handlers.
+                    await context.route("**/*", functools.partial(self._guard_navigation, session))
                 if not context.pages:
                     await context.new_page()
                 self._sessions[session_name] = session
@@ -322,7 +333,9 @@ class BrowserManager:
         async def on_dialog(dialog) -> None:
             accept = session.accept_dialogs
             message = " ".join((dialog.message or "").split())[:200]
-            session.dialogs.append(f"{dialog.type} {message!r} → {'accepted' if accept else 'dismissed'}")
+            session.notes.append(
+                f"💬 The page showed a pop-up: {dialog.type} {message!r} → {'accepted' if accept else 'dismissed'}"
+            )
             try:
                 if accept:
                     await dialog.accept()
@@ -332,6 +345,41 @@ class BrowserManager:
                 pass
 
         page.on("dialog", on_dialog)
+
+    async def navigation_problem(self, url: str) -> Optional[str]:
+        """URL policy check for a page load, including DNS for BROWSER_BLOCK_PRIVATE_NETWORKS."""
+        problem = check_url_allowed(url, self.settings)
+        if problem or not self.settings.block_private_networks:
+            return problem
+        host = urlsplit(url).hostname or ""
+        if host and await resolves_to_private(host):
+            return f"❌ {host} resolves to a private/internal address (blocked by BROWSER_BLOCK_PRIVATE_NETWORKS)."
+        return None
+
+    async def _guard_navigation(self, session: BrowserSession, route) -> None:
+        request = route.request
+        try:
+            if request.is_navigation_request():
+                problem = await self.navigation_problem(request.url)
+                if problem:
+                    session.notes.append(_BLOCK_NOTE + problem.removeprefix("❌ "))
+                    await route.abort("blockedbyclient")
+                    return
+            await route.continue_()
+        except PlaywrightError:
+            pass  # the page or browser closed while the request was pending
+
+    def session_for(self, page: Page) -> Optional[BrowserSession]:
+        return next((s for s in self._sessions.values() if s.context is page.context), None)
+
+    def _pop_block_note(self, page: Page) -> Optional[str]:
+        """Take the latest 'blocked page load' note for this page's session (it becomes the error instead)."""
+        sess = self.session_for(page)
+        if sess is not None:
+            for i in range(len(sess.notes) - 1, -1, -1):
+                if sess.notes[i].startswith(_BLOCK_NOTE):
+                    return sess.notes.pop(i)
+        return None
 
     @staticmethod
     def _is_alive(session: BrowserSession) -> bool:
@@ -356,6 +404,7 @@ class BrowserManager:
         if page is None:
             page = await sess.context.new_page()
             sess.active_index = len(sess.pages) - 1
+        await self.enforce_policy(page)  # the page may have redirected on its own since the last tool call
         return page
 
     async def close(self, session_name: str = "default") -> bool:
@@ -411,26 +460,58 @@ class BrowserManager:
 
     async def goto(self, page: Page, url: str, wait_until: str = "domcontentloaded") -> Optional[int]:
         target = self.check_url(url)
+        status: Optional[int] = None
         try:
             response = await page.goto(target, wait_until=wait_until)
+            status = response.status if response else None
         except PlaywrightTimeout:
             raise BrowserError(f"❌ Timed out loading {target} after {self.settings.timeout_ms // 1000}s.")
         except PlaywrightError as exc:
             message = str(exc).splitlines()[0]
+            if "ERR_BLOCKED_BY_CLIENT" in message and (blocked := self._pop_block_note(page)):
+                raise BrowserError(f"❌ Could not open {target}: {blocked.removeprefix(_BLOCK_NOTE)}")
             if "Download is starting" in message:
                 raise BrowserError(f"❌ {target} is a file download, not a web page.")
-            if "interrupted by another navigation" in message and "chrome-error://" not in message:
-                # The site redirected itself while loading (very common on LinkedIn and other
-                # single-page apps). Follow it instead of failing.
-                try:
-                    await page.wait_for_load_state("domcontentloaded")
-                except PlaywrightError:
-                    pass
-                await settle(page)
-                return None
-            raise BrowserError(f"❌ Could not open {target}: {message}")
+            if "interrupted by another navigation" not in message or "chrome-error://" in message:
+                raise BrowserError(f"❌ Could not open {target}: {message}")
+            # The site redirected itself while loading (very common on LinkedIn and other
+            # single-page apps). Follow it instead of failing.
+            try:
+                await page.wait_for_load_state("domcontentloaded")
+            except PlaywrightError:
+                pass
         await settle(page)
-        return response.status if response else None
+        if await self.enforce_policy(page):
+            blocked = self._pop_block_note(page) or ""
+            raise BrowserError(
+                f"❌ Could not open {target}: it redirected to a blocked page. {blocked.removeprefix(_BLOCK_NOTE)}"
+            )
+        return status
+
+    async def enforce_policy(self, page: Page) -> bool:
+        """
+        Clear the page if it ended up on a blocked URL and record why in the session notes.
+
+        context.route() stops blocked links, new tabs, and script navigations before any request
+        is sent, but it never sees HTTP redirects; this catches those after they load, before
+        any tool reads the page.
+        """
+        if not self.settings.navigation_rules_active or page.is_closed():
+            return False
+        url = page.url
+        if not url.startswith(("http://", "https://")):
+            return False
+        problem = await self.navigation_problem(url)
+        if problem is None:
+            return False
+        try:
+            await page.goto("about:blank")
+        except PlaywrightError:
+            pass
+        sess = self.session_for(page)
+        if sess is not None:
+            sess.notes.append(_BLOCK_NOTE + problem.removeprefix("❌ "))
+        return True
 
     # ------------------------------------------------------------------
     # Reading

@@ -155,6 +155,16 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(PAGE2)
         if path == "/page3":
             return self._send(PAGE3)
+        if path == "/links-out":
+            other = base.replace("127.0.0.1", "localhost")
+            return self._send(f'<html><head><title>Links out</title></head><body>'
+                              f'<a href="{other}/page2">External page two</a> '
+                              f'<a href="/redirect-local">Redirecting link</a></body></html>')
+        if path == "/redirect-local":
+            return self._redirect(base.replace("127.0.0.1", "localhost") + "/page2")
+        if path == "/tall":
+            return self._send('<html><head><title>Tall</title></head><body>'
+                              '<div style="height:20000px">Tall page</div></body></html>')
         if path == "/ddg/html/":
             q = parse_qs(parts.query).get("q", [""])[0]
             return self._send(search_page(base, q))
