@@ -328,7 +328,7 @@ uv sync
 uv run python -m unittest discover -s tests -v
 ```
 
-The test suite (**38 tests**, run by GitHub Actions on every push and pull request) launches a real headless browser against [tests/fake_site.py](tests/fake_site.py) — simulating regular pages, DuckDuckGo/Bing search results with CAPTCHA fallback, and a LinkedIn profile editor — so it requires **no internet access and no real LinkedIn account**. Set `BROWSER_CHANNEL=chromium` to test against bundled Chromium instead of Chrome.
+The test suite (**39 tests**, run by GitHub Actions on every push and pull request) launches a real headless browser against [tests/fake_site.py](tests/fake_site.py) — simulating regular pages, DuckDuckGo/Bing search results with CAPTCHA fallback, and a LinkedIn profile editor — so it requires **no internet access and no real LinkedIn account**. Set `BROWSER_CHANNEL=chromium` to test against bundled Chromium instead of Chrome.
 
 ---
 

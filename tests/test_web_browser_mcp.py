@@ -262,10 +262,15 @@ class PageToolTests(BrowserTestCase):
 
     def test_snapshot_sees_shadow_dom_and_hover(self):
         self.run_async(server.browser_navigate(self.url("/page3")))
-        refs = self.refs(self.run_async(server.browser_snapshot()))
+        snap = self.run_async(server.browser_snapshot())
+        refs = self.refs(snap)
         shadow_ref = next(r for r, l in refs.items() if "'Shadow button'" in l)
+        frame_ref = next(r for r, l in refs.items() if "'Frame button'" in l and "[iframe]" in l)
         self.assertIn("✅ Clicked", self.run_async(server.browser_click(ref=shadow_ref)))
         self.assertIn("Shadow clicked", self.run_async(server.browser_get_text(selector="#status")))
+        self.assertIn("✅ Clicked", self.run_async(server.browser_click(ref=frame_ref)))
+        self.assertIn("Frame clicked", self.run_async(server.browser_get_text()))
+        self.assertIn("Shadow link", self.run_async(server.browser_get_links(contains="Shadow link")))
         self.assertIn("✅ Hovering", self.run_async(server.browser_hover(selector="#menu")))
         self.assertIn("Menu opened", self.run_async(server.browser_get_text(selector="#status")))
 
@@ -335,6 +340,24 @@ class PageToolTests(BrowserTestCase):
             self.assertNotIn("Reached the second page", self.run_async(server.browser_get_text()))
         finally:
             server._settings.blocked_domains = []
+            self.run_async(server._browser.close("default"))
+
+    def test_private_network_blocks_subresource_fetch(self):
+        self.run_async(server._browser.close("default"))
+        server._settings.block_private_networks = True
+        try:
+            sess = self.run_async(server._browser.session("default"))
+            page = sess.active_page()
+            # Bypass top-level check_url by serving page via route or checking fetch directly from about:blank
+            blocked_url = self.url("/page2")
+            result = self.run_async(page.evaluate(
+                f"() => fetch({blocked_url!r}).then(() => 'ok').catch(() => 'blocked')"
+            ))
+            self.assertEqual(result, "blocked")
+            notes = "\n".join(sess.notes)
+            self.assertIn("private/internal address", notes)
+        finally:
+            server._settings.block_private_networks = False
             self.run_async(server._browser.close("default"))
 
     def test_full_page_screenshot_is_capped(self):

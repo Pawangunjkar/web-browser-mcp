@@ -58,7 +58,7 @@ _SECRET_AUTOCOMPLETE = re.compile(r"(password|cc-number|cc-csc|cc-exp|one-time-c
 # ------------------------------------------------------------------
 
 _SNAPSHOT_JS = r"""
-({scope, maxElements}) => {
+({scope, maxElements, startIndex}) => {
   const SELECTOR = [
     'a[href]', 'button', 'input:not([type=hidden])', 'textarea', 'select', 'summary',
     '[role=button]', '[role=link]', '[role=textbox]', '[role=combobox]', '[role=checkbox]',
@@ -102,7 +102,8 @@ _SNAPSHOT_JS = r"""
   };
 
   const out = [];
-  let n = 0;
+  const base = startIndex || 0;
+  let n = base;
   for (const el of candidates) {
     if (!visible(el)) continue;
     if (out.length >= maxElements) { n++; continue; }
@@ -125,7 +126,7 @@ _SNAPSHOT_JS = r"""
     if (dialogs.some(d => d.contains(el))) item.in_dialog = true;
     out.push(item);
   }
-  return {elements: out, total: n, dialog_open: dialogs.length > 0,
+  return {elements: out, found: n - base, next_index: n, dialog_open: dialogs.length > 0,
           scoped_to_dialog: root !== document};
 }
 """
@@ -160,15 +161,21 @@ _LINKS_JS = r"""
   const seen = new Set();
   const out = [];
   const needle = (contains || '').toLowerCase();
-  for (const a of document.querySelectorAll('a[href]')) {
+  const walk = (root, fn) => {
+    for (const el of root.querySelectorAll('*')) {
+      fn(el);
+      if (el.shadowRoot) walk(el.shadowRoot, fn);
+    }
+  };
+  walk(document, a => {
+    if (out.length >= maxLinks || !a.matches('a[href]')) return;
     const href = a.href;
-    if (!href || href.startsWith('javascript:') || seen.has(href)) continue;
+    if (!href || href.startsWith('javascript:') || seen.has(href)) return;
     const text = (a.innerText || a.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
-    if (needle && !href.toLowerCase().includes(needle) && !text.toLowerCase().includes(needle)) continue;
+    if (needle && !href.toLowerCase().includes(needle) && !text.toLowerCase().includes(needle)) return;
     seen.add(href);
     out.push({text: text.slice(0, 120), href});
-    if (out.length >= maxLinks) break;
-  }
+  });
   return out;
 }
 """
@@ -346,15 +353,20 @@ class BrowserManager:
 
         page.on("dialog", on_dialog)
 
-    async def navigation_problem(self, url: str) -> Optional[str]:
-        """URL policy check for a page load, including DNS for BROWSER_BLOCK_PRIVATE_NETWORKS."""
-        problem = check_url_allowed(url, self.settings)
-        if problem or not self.settings.block_private_networks:
-            return problem
-        host = urlsplit(url).hostname or ""
+    async def _private_network_problem(self, url: str) -> Optional[str]:
+        if not self.settings.block_private_networks:
+            return None
+        host = (urlsplit(url).hostname or "").lower()
         if host and await resolves_to_private(host):
             return f"❌ {host} resolves to a private/internal address (blocked by BROWSER_BLOCK_PRIVATE_NETWORKS)."
         return None
+
+    async def navigation_problem(self, url: str) -> Optional[str]:
+        """URL policy check for a page load, including DNS for BROWSER_BLOCK_PRIVATE_NETWORKS."""
+        problem = check_url_allowed(url, self.settings)
+        if problem:
+            return problem
+        return await self._private_network_problem(url)
 
     async def _guard_navigation(self, session: BrowserSession, route) -> None:
         request = route.request
@@ -362,6 +374,14 @@ class BrowserManager:
             if request.is_navigation_request():
                 problem = await self.navigation_problem(request.url)
                 if problem:
+                    session.notes.append(_BLOCK_NOTE + problem.removeprefix("❌ "))
+                    await route.abort("blockedbyclient")
+                    return
+            elif self.settings.block_private_networks and request.url.startswith(("http://", "https://")):
+                problem = check_url_allowed(request.url, self.settings)
+                if not problem:
+                    problem = await self._private_network_problem(request.url)
+                if problem and "private/internal" in problem:
                     session.notes.append(_BLOCK_NOTE + problem.removeprefix("❌ "))
                     await route.abort("blockedbyclient")
                     return
@@ -518,17 +538,97 @@ class BrowserManager:
     # ------------------------------------------------------------------
 
     async def snapshot(self, page: Page, scope: str = "all", max_elements: int = MAX_SNAPSHOT_ELEMENTS) -> dict:
-        return await page.evaluate(_SNAPSHOT_JS, {"scope": scope, "maxElements": max_elements})
+        snap = await page.main_frame.evaluate(_SNAPSHOT_JS, {"scope": scope, "maxElements": max_elements, "startIndex": 0})
+        elements = list(snap["elements"])
+        total = int(snap.get("found", len(elements)))
+        next_index = int(snap.get("next_index", total))
+        dialog_open = bool(snap.get("dialog_open"))
+        if not snap.get("scoped_to_dialog"):
+            for child in [f for f in page.frames if f != page.main_frame and not f.is_detached()]:
+                remaining = max(0, max_elements - len(elements))
+                try:
+                    child_snap = await child.evaluate(
+                        _SNAPSHOT_JS,
+                        {"scope": "all", "maxElements": remaining, "startIndex": next_index},
+                    )
+                except PlaywrightError:
+                    continue
+                for el in child_snap.get("elements", []):
+                    el["in_frame"] = True
+                    elements.append(el)
+                total += int(child_snap.get("found", 0))
+                next_index = int(child_snap.get("next_index", next_index))
+                dialog_open = dialog_open or bool(child_snap.get("dialog_open"))
+        return {
+            "elements": elements,
+            "total": total,
+            "dialog_open": dialog_open,
+            "scoped_to_dialog": bool(snap.get("scoped_to_dialog")),
+        }
 
     async def text(self, page: Page, selector: str = "", main_only: bool = False) -> Optional[str]:
-        return await page.evaluate(_TEXT_JS, {"selector": selector or None, "mainOnly": main_only})
+        main_text = await page.main_frame.evaluate(_TEXT_JS, {"selector": selector or None, "mainOnly": main_only})
+        children = [f for f in page.frames if f != page.main_frame and not f.is_detached()]
+        if selector:
+            if main_text is not None:
+                return main_text
+            for child in children:
+                try:
+                    found = await child.evaluate(_TEXT_JS, {"selector": selector, "mainOnly": main_only})
+                except PlaywrightError:
+                    continue
+                if found is not None:
+                    return found
+            return None
+        if main_only or not children:
+            return main_text
+        parts = [main_text] if main_text else []
+        for child in children:
+            try:
+                child_text = await child.evaluate(_TEXT_JS, {"selector": None, "mainOnly": False})
+            except PlaywrightError:
+                continue
+            if child_text:
+                parts.append(f"[iframe]\n{child_text}")
+        return "\n\n".join(parts)
 
     async def links(self, page: Page, contains: str = "", max_links: int = 100) -> list[dict]:
-        return await page.evaluate(_LINKS_JS, {"contains": contains, "maxLinks": max_links})
+        seen: set[str] = set()
+        out: list[dict] = []
+        for frame in [page.main_frame] + [f for f in page.frames if f != page.main_frame and not f.is_detached()]:
+            if len(out) >= max_links:
+                break
+            try:
+                rows = await frame.evaluate(_LINKS_JS, {"contains": contains, "maxLinks": max_links - len(out)})
+            except PlaywrightError:
+                continue
+            for item in rows:
+                href = item.get("href", "")
+                if href and href not in seen:
+                    seen.add(href)
+                    out.append(item)
+        return out
 
     # ------------------------------------------------------------------
     # Element lookup
     # ------------------------------------------------------------------
+
+    async def _locator_in_frame(
+        self,
+        frame,
+        *,
+        ref: str,
+        selector: str,
+        text: str,
+        label: str,
+    ) -> Locator:
+        if ref:
+            return frame.locator(f'[data-mcp-ref="{ref.strip()}"]')
+        if selector:
+            return frame.locator(selector)
+        if label:
+            return await self._exact_first(frame.get_by_label(label, exact=True), frame.get_by_label(label))
+        return await self._exact_first(frame.get_by_text(text, exact=True), frame.get_by_text(text))
 
     async def locate(
         self,
@@ -538,37 +638,40 @@ class BrowserManager:
         text: str = "",
         label: str = "",
     ) -> Locator:
-        """Find exactly one element by snapshot ref, CSS/Playwright selector, visible text, or label."""
+        """Find exactly one element across main document and iframes by ref, selector, text, or label."""
         if ref:
             if not re.fullmatch(r"e\d{1,5}", ref.strip()):
                 raise BrowserError(f"❌ '{ref}' is not a snapshot ref (refs look like 'e12').")
-            locator = page.locator(f'[data-mcp-ref="{ref.strip()}"]')
             what = f"ref {ref}"
         elif selector:
-            locator = page.locator(selector)
             what = f"selector {selector!r}"
         elif label:
-            locator = await self._exact_first(page.get_by_label(label, exact=True), page.get_by_label(label))
             what = f"label {label!r}"
         elif text:
-            locator = await self._exact_first(page.get_by_text(text, exact=True), page.get_by_text(text))
             what = f"text {text!r}"
         else:
             raise BrowserError("❌ Say which element: pass ref (from browser_snapshot), selector, label, or text.")
 
-        try:
-            count = await locator.count()
-        except PlaywrightError as exc:
-            raise BrowserError(f"❌ Invalid {what}: {str(exc).splitlines()[0]}")
-        if count == 0:
-            hint = " The page changed since the snapshot; run browser_snapshot again." if ref else ""
-            raise BrowserError(f"❌ No element found for {what}.{hint}")
-        if count > 1 and not ref:
-            visible = [locator.nth(i) for i in range(min(count, 20))]
-            for candidate in visible:
-                if await candidate.is_visible():
-                    return candidate
-        return locator.first
+        frames = [page.main_frame] + [f for f in page.frames if f != page.main_frame and not f.is_detached()]
+        for frame in frames:
+            try:
+                locator = await self._locator_in_frame(frame, ref=ref, selector=selector, text=text, label=label)
+                count = await locator.count()
+            except PlaywrightError as exc:
+                if frame is page.main_frame:
+                    raise BrowserError(f"❌ Invalid {what}: {str(exc).splitlines()[0]}")
+                continue
+            if count == 0:
+                continue
+            if count > 1 and not ref:
+                visible = [locator.nth(i) for i in range(min(count, 20))]
+                for candidate in visible:
+                    if await candidate.is_visible():
+                        return candidate
+            return locator.first
+
+        hint = " The page changed since the snapshot; run browser_snapshot again." if ref else ""
+        raise BrowserError(f"❌ No element found for {what}.{hint}")
 
     @staticmethod
     async def _exact_first(exact: Locator, partial: Locator) -> Locator:

@@ -43,6 +43,13 @@ build-backend = "hatchling.build"
 [tool.hatch.build.targets.wheel]
 packages = ["src/web_browser_mcp"]
 
+[tool.ruff.lint]
+select = ["F", "E9", "T20"]
+
+[tool.ruff.lint.per-file-ignores]
+"src/web_browser_mcp/browser_manager.py" = ["T20"]
+"src/web_browser_mcp/config.py" = ["T20"]
+
 [tool.hatch.build.targets.sdist]
 include = [
     "src",

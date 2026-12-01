@@ -62,10 +62,11 @@ PAGE3 = """<!doctype html><html><head><title>Widgets</title></head><body><main>
 customElements.define('fancy-widget', class extends HTMLElement {
   connectedCallback() {
     const root = this.attachShadow({mode: 'open'});
-    root.innerHTML = '<button onclick="document.getElementById(\\'status\\').innerText=\\'Shadow clicked\\'">Shadow button</button>';
+    root.innerHTML = '<button onclick="document.getElementById(\\'status\\').innerText=\\'Shadow clicked\\'">Shadow button</button> <a href="/page2">Shadow link</a>';
   }
 });
 </script>
+<iframe src="/iframe-child" title="Embedded frame"></iframe>
 </main></body></html>"""
 
 
@@ -155,6 +156,20 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(PAGE2)
         if path == "/page3":
             return self._send(PAGE3)
+        if path == "/iframe-child":
+            return self._send(
+                '<!doctype html><html><body><p id="fstatus">Frame ready</p>'
+                '<button onclick="document.getElementById(\'fstatus\').innerText=\'Frame clicked\'">Frame button</button>'
+                '</body></html>'
+            )
+        if path == "/ssrf-subresource":
+            return self._send(
+                '<!doctype html><html><head><title>Subresource</title></head><body>'
+                '<div id="res">pending</div>'
+                '<script>fetch("/page2").then(r=>r.text()).then(t=>{document.getElementById("res").innerText="fetched";})'
+                '.catch(()=>{document.getElementById("res").innerText="blocked";});</script>'
+                '</body></html>'
+            )
         if path == "/links-out":
             other = base.replace("127.0.0.1", "localhost")
             return self._send(f'<html><head><title>Links out</title></head><body>'

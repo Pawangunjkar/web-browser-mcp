@@ -148,6 +148,8 @@ def _format_snapshot(snap: dict, limit_note: bool = True) -> str:
             parts.append("(disabled)")
         if el.get("in_dialog") and not snap.get("scoped_to_dialog"):
             parts.append("[dialog]")
+        if el.get("in_frame"):
+            parts.append("[iframe]")
         lines.append("  " + " ".join(parts))
     shown = len(snap.get("elements", []))
     total = snap.get("total", shown)
