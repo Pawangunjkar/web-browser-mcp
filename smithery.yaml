@@ -22,7 +22,7 @@ startCommand:
   commandFunction: |-
     (config) => ({
       command: 'uvx',
-      args: ['web-browser-mcp'],
+      args: ['--from', 'git+https://github.com/Pawangunjkar/web-browser-mcp', 'web-browser-mcp'],
       env: Object.fromEntries(
         Object.entries(config).filter(([_, v]) => v != null && v !== '')
       )

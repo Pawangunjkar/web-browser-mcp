@@ -35,7 +35,7 @@ twine upload dist/*
 ### Verify install
 
 ```bash
-uvx web-browser-mcp --help
+uvx --from git+https://github.com/Pawangunjkar/web-browser-mcp web-browser-mcp --help
 # Or add to MCP config:
 ```
 
@@ -44,7 +44,7 @@ uvx web-browser-mcp --help
   "mcpServers": {
     "web-browser": {
       "command": "uvx",
-      "args": ["web-browser-mcp"],
+      "args": ["--from", "git+https://github.com/Pawangunjkar/web-browser-mcp", "web-browser-mcp"],
       "env": {
         "BROWSER_CHANNEL": "chrome"
       }
@@ -64,7 +64,7 @@ Smithery is the primary MCP package registry.
 3. Smithery reads `smithery.yaml` automatically
 4. Complete the review flow
 
-**Prerequisite:** Publish to PyPI first (Smithery uses `uvx web-browser-mcp`).
+**Prerequisite:** Publish to PyPI first (Smithery uses `uvx --from git+https://github.com/Pawangunjkar/web-browser-mcp web-browser-mcp`).
 
 **CLI alternative:**
 
