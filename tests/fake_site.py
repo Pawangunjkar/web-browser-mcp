@@ -35,6 +35,9 @@ PAGE1 = """<!doctype html><html><head><title>Test Page One</title></head><body>
 <form onsubmit="event.preventDefault(); document.getElementById('status').innerText='Saved: ' + document.getElementById('name').value;">
   <label for="name">Full name</label><input id="name" name="name" type="text">
   <label for="pw">Password</label><input id="pw" name="password" type="password">
+  <label for="cc">Card number</label><input id="cc" autocomplete="cc-number" value="4111 1111 1111 1111">
+  <label for="code">Verification code</label><input id="code" name="otp_code" value="482913">
+  <input name="cardnumber" value="5500 0000 0000 0004">
   <label for="color">Color</label>
   <select id="color"><option value="r">Red</option><option value="g">Green</option></select>
   <button type="button" id="more" onclick="document.getElementById('status').innerText='Expanded'">Show more</button>

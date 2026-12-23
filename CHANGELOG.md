@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+### Security
+
+- `browser_snapshot` no longer shows the values of card-number, security-code and one-time-code fields (it hid only passwords before), including fields inside iframes and unlabelled fields that used their own value as their name. The same field list decides which fields `browser_fill` refuses; it now also recognises names such as `cardnumber`, `cvv` and `otp_code`.
+
 ## [1.3.0] — 2026-11-29
 
 ### Fixed

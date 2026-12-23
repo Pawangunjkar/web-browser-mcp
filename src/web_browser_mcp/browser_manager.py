@@ -49,8 +49,11 @@ _SUBMIT_WORDS = re.compile(
     re.I,
 )
 
-# Fields this server never fills: the user types secrets themselves.
-_SECRET_AUTOCOMPLETE = re.compile(r"(password|cc-number|cc-csc|cc-exp|one-time-code)", re.I)
+# Fields this server never fills, and whose values snapshots never show: the user types secrets themselves.
+# Matched against a field's autocomplete and name attributes; the same pattern runs inside the page.
+_SECRET_PATTERN = (r"password|passcode|cc-number|cc-csc|cc-exp|card.?number|cvc|cvv|security.?code|"
+                   r"one-time-code|(?:^|[^a-z])otp(?:[^a-z]|$)")
+_SECRET_AUTOCOMPLETE = re.compile(_SECRET_PATTERN, re.I)
 
 
 # ------------------------------------------------------------------
@@ -58,7 +61,10 @@ _SECRET_AUTOCOMPLETE = re.compile(r"(password|cc-number|cc-csc|cc-exp|one-time-c
 # ------------------------------------------------------------------
 
 _SNAPSHOT_JS = r"""
-({scope, maxElements, startIndex}) => {
+({scope, maxElements, startIndex, secretPattern}) => {
+  const SECRET = new RegExp(secretPattern, 'i');
+  const isSecret = el => (el.getAttribute('type') || '').toLowerCase() === 'password' ||
+    SECRET.test([el.getAttribute('autocomplete') || '', el.getAttribute('name') || ''].join(' '));
   const SELECTOR = [
     'a[href]', 'button', 'input:not([type=hidden])', 'textarea', 'select', 'summary',
     '[role=button]', '[role=link]', '[role=textbox]', '[role=combobox]', '[role=checkbox]',
@@ -98,7 +104,7 @@ _SNAPSHOT_JS = r"""
     }
     if (el.labels && el.labels.length) return Array.from(el.labels).map(l => l.innerText).join(' ');
     return el.getAttribute('placeholder') || el.innerText || el.getAttribute('title') ||
-           el.getAttribute('alt') || (el.tagName === 'INPUT' ? el.value : '') || el.getAttribute('name') || '';
+           el.getAttribute('alt') || (el.tagName === 'INPUT' && !isSecret(el) ? el.value : '') || el.getAttribute('name') || '';
   };
 
   const out = [];
@@ -116,7 +122,7 @@ _SNAPSHOT_JS = r"""
     if (el.isContentEditable && !el.getAttribute('role')) role = 'editable';
     const item = {ref, role, name: clean(labelOf(el)).slice(0, 80)};
     if (tag === 'input' || tag === 'textarea' || tag === 'select') {
-      if (type === 'password') item.value = '••••';
+      if (isSecret(el)) item.value = el.value ? '••••' : '';
       else if (type === 'checkbox' || type === 'radio') item.checked = el.checked;
       else item.value = clean(el.value).slice(0, 80);
     }
@@ -538,7 +544,7 @@ class BrowserManager:
     # ------------------------------------------------------------------
 
     async def snapshot(self, page: Page, scope: str = "all", max_elements: int = MAX_SNAPSHOT_ELEMENTS) -> dict:
-        snap = await page.main_frame.evaluate(_SNAPSHOT_JS, {"scope": scope, "maxElements": max_elements, "startIndex": 0})
+        snap = await page.main_frame.evaluate(_SNAPSHOT_JS, {"scope": scope, "maxElements": max_elements, "startIndex": 0, "secretPattern": _SECRET_PATTERN})
         elements = list(snap["elements"])
         total = int(snap.get("found", len(elements)))
         next_index = int(snap.get("next_index", total))
@@ -549,7 +555,7 @@ class BrowserManager:
                 try:
                     child_snap = await child.evaluate(
                         _SNAPSHOT_JS,
-                        {"scope": "all", "maxElements": remaining, "startIndex": next_index},
+                        {"scope": "all", "maxElements": remaining, "startIndex": next_index, "secretPattern": _SECRET_PATTERN},
                     )
                 except PlaywrightError:
                     continue

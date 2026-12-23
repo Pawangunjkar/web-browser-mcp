@@ -125,6 +125,10 @@ class HeuristicTests(unittest.TestCase):
         self.assertTrue(secret({"type": "text", "autocomplete": "cc-number"}))
         self.assertTrue(secret({"type": "text", "autocomplete": "one-time-code"}))
         self.assertFalse(secret({"type": "text", "autocomplete": "name"}))
+        self.assertTrue(secret({"type": "text", "name": "cardnumber"}))
+        self.assertTrue(secret({"type": "tel", "name": "otp_code"}))
+        self.assertTrue(secret({"type": "text", "name": "cvv"}))
+        self.assertFalse(secret({"type": "text", "name": "footprint"}))
 
     def test_unwrap_redirect(self):
         url = "https://duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%2Fa%3Fb%3D1&rut=x"
@@ -205,6 +209,9 @@ class PageToolTests(BrowserTestCase):
         snap = self.run_async(server.browser_snapshot())
         self.assertIn("'Full name'", snap)
         self.assertIn("••••", snap)  # password field values are never shown
+        for typed in ("4111", "482913", "5500"):  # nor card numbers and one-time codes the user typed
+            self.assertNotIn(typed, snap)
+        self.assertIn("'Card number'", snap)
 
         refs = {line.split("]")[0].strip(" ["): line for line in snap.splitlines() if line.strip().startswith("[e")}
         name_ref = next(r for r, l in refs.items() if "'Full name'" in l)
